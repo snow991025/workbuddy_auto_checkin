@@ -21,12 +21,20 @@
 
 import html
 import json
+import math
 import os
 import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
+
+TZ_CN = timezone(timedelta(hours=8))
+
+# 诊断用：把关键接口的原始返回攒起来，最后写进 step summary。
+# 数字对不上时，看这里就能知道服务端到底给了什么字段名。
+DIAG = {}
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
@@ -150,12 +158,29 @@ def unwrap(body):
 
 # ---------------------------------------------------------------- 账户可用积分
 
+def to_int(value):
+    """宽松取整：兼容 int / float / 数字字符串；取不到返回 None。
+
+    后端把 int64 容量字段序列化成字符串很常见（避免 JS 精度丢失），
+    客户端解析时也是先 Number() 再判断，这里必须同样宽松，否则整排 0。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number)
+
+
 def _capacity(pkg, *keys):
     """取一个积分包的容量字段，兼容驼峰/下划线两种命名。"""
     for key in keys:
-        value = pkg.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            return int(value)
+        number = to_int(pkg.get(key))
+        if number is not None and number > 0:
+            return number
     return 0
 
 
@@ -185,15 +210,25 @@ def fetch_balance(headers, endpoint):
             if not api_ok(code, body):
                 continue
             data = unwrap(body)
+            DIAG["resource_summary"] = masked(body)
             packages = data.get("Packages") or data.get("packages")
-            if isinstance(packages, list):
-                left, total = _sum_packages(packages)
-                return {"left": left, "total": total, "unlimited": False,
-                        "paid": bool(data.get("IsPaidUser") or data.get("is_paid_user"))}
+            if not isinstance(packages, list):
+                continue
+            if not packages:
+                # 有积分就必然有包，空列表说明这个接口没给到本账号的数据
+                log("  · 包列表为空，视为未取到（不当作 0 积分）")
+                continue
+            left, total = _sum_packages(packages)
+            log("  [积分-解析] 包数=%d 可用=%s 总额度=%s；首个包的字段=%s"
+                % (len(packages), fmt_num(left), fmt_num(total),
+                   json.dumps(packages[0], ensure_ascii=False)[:300]))
+            return {"left": left, "total": total, "unlimited": False,
+                    "paid": bool(data.get("IsPaidUser") or data.get("is_paid_user"))}
 
         # 企业账号兜底：先拿 enterprise_id，再查额度
         code, body = get(endpoint + "/v2/console/accounts", headers)
         log("  [积分-账号] HTTP %s %s" % (code, json.dumps(masked(body), ensure_ascii=False)))
+        DIAG["accounts"] = masked(body)
         accounts = dig(unwrap(body), "accounts")
         for acc in accounts if isinstance(accounts, list) else []:
             eid = dig(acc, "enterprise_id") or dig(acc, "enterpriseId")
@@ -207,13 +242,13 @@ def fetch_balance(headers, endpoint):
             if not api_ok(code, body):
                 continue
             data = unwrap(body)
-            limit = dig(data, "limit_num")
-            used = dig(data, "used_num")
+            DIAG["enterprise_usage"] = masked(body)
+            limit = to_int(dig(data, "limit_num"))
+            used = to_int(dig(data, "used_num")) or 0
             if limit == -1:
                 return {"left": -1, "total": -1, "unlimited": True, "paid": True}
-            if isinstance(limit, (int, float)):
-                used = used if isinstance(used, (int, float)) else 0
-                return {"left": int(limit) - int(used), "total": int(limit),
+            if limit is not None:
+                return {"left": limit - used, "total": limit,
                         "unlimited": False, "paid": True}
     except Exception as e:
         log("  [积分] 取数异常（不影响签到结论）：%s: %s" % (type(e).__name__, e))
@@ -222,19 +257,80 @@ def fetch_balance(headers, endpoint):
 
 # ---------------------------------------------------------------- 签到
 
+def _parse_date(value):
+    """把 checkin_dates 里的单个元素解析成 date；解析不了返回 None。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if ts > 1e12:          # 毫秒时间戳
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, TZ_CN).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return datetime.strptime(text[:10].replace("/", "-"), "%Y-%m-%d").date()
+        except ValueError:
+            pass
+        if len(text) >= 8 and text[:8].isdigit():
+            try:
+                return datetime.strptime(text[:8], "%Y%m%d").date()
+            except ValueError:
+                pass
+    return None
+
+
+def streak_from_dates(raw):
+    """用签到日期列表反算真实连续天数。数据不可用时返回 None（交给接口值兜底）。
+
+    以北京时间为「今天」：今天已签就从今天往前数，今天未签就从昨天往前数。
+    这样「昨天没签、今天签了」会得到 1，而不是把服务端的旧值照搬过来。
+    """
+    if not isinstance(raw, list) or not raw:
+        return None
+    days = {d for d in (_parse_date(x) for x in raw) if d}
+    if not days:
+        return None
+    today = datetime.now(TZ_CN).date()
+    cursor = today if today in days else today - timedelta(days=1)
+    if cursor not in days:
+        return 0
+    count = 0
+    while cursor in days:
+        count += 1
+        cursor -= timedelta(days=1)
+    return count
+
+
 def activity_snapshot(status):
     """签到活动自身的状态快照。
 
     注意 total_credits 是「签到活动累计获得的积分」，不是账户可用积分 ——
     两者含义不同，别混用。这里只留作日志/调试，不参与推送文案。
+
+    连续天数优先用 checkin_dates 反算（真实签到记录），接口的 streak_days 只作兜底：
+    两个值不一致时说明接口那个数不代表当前连续天数，以签到日期为准。
     """
     snap = {}
-    streak = dig(status, "streak_days")
-    if isinstance(streak, (int, float)) and not isinstance(streak, bool):
-        snap["streak_days"] = int(streak)
-    total = dig(status, "total_credits")
-    if isinstance(total, (int, float)) and not isinstance(total, bool):
-        snap["activity_total_credits"] = int(total)
+    api_streak = to_int(dig(status, "streak_days"))
+    dates_streak = streak_from_dates(dig(status, "checkin_dates"))
+
+    if dates_streak is not None:
+        snap["streak_days"] = dates_streak
+        snap["streak_source"] = "dates"
+        if api_streak is not None and api_streak != dates_streak:
+            log("  · 连续天数不一致：接口 streak_days=%s，按 checkin_dates 反算=%s（采用后者）"
+                % (api_streak, dates_streak))
+        if api_streak is not None:
+            snap["streak_days_api"] = api_streak
+    elif api_streak is not None:
+        snap["streak_days"] = api_streak
+        snap["streak_source"] = "api"
+
+    total = to_int(dig(status, "total_credits"))
+    if total is not None:
+        snap["activity_total_credits"] = total
     return snap
 
 
@@ -242,6 +338,7 @@ def run_checkin(headers, endpoint):
     """查状态 → 未签才领。返回 (ok, 汇报 dict)。"""
     scode, sbody = post(endpoint + "/v2/billing/meter/checkin-activity-status", headers)
     log("  [签到-状态] HTTP %s %s" % (scode, json.dumps(masked(sbody), ensure_ascii=False)))
+    DIAG["checkin_status"] = masked(sbody)
 
     if scode == CODE_NO_NETWORK:
         return False, {"result": "NETWORK", "report": "网络不可达，签到未完成"}
@@ -263,6 +360,7 @@ def run_checkin(headers, endpoint):
 
     ccode, cbody = post(endpoint + "/v2/billing/meter/daily-checkin", headers)
     log("  [签到-领取] HTTP %s %s" % (ccode, json.dumps(masked(cbody), ensure_ascii=False)))
+    DIAG["daily_checkin"] = masked(cbody)
 
     if ccode == CODE_NO_NETWORK:
         return False, {"result": "NETWORK", "report": "领取请求未送达，签到未完成"}
@@ -542,13 +640,20 @@ def main():
 
             push_line = ("✅ 已推送到 Telegram" if push_ok
                          else "❌ 推送失败：%s" % push_reason)
+            streak_src = checkin.get("streak_source")
             with open(result_file, "w", encoding="utf-8") as f:
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin["report"])
-                f.write("| 连续签到 | %s |\n" % streak_cell)
+                f.write("| 连续签到 | %s（来源：%s） |\n"
+                        % (streak_cell, "签到日期反算" if streak_src == "dates" else "接口字段"))
                 f.write("| 可用积分 | %s |\n" % balance_cell)
                 f.write("| Telegram 推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
+                # 数字对不上时，这里就是唯一的真相来源：服务端到底返回了什么
+                if DIAG:
+                    f.write("\n<details><summary>诊断：接口原始返回（对不上时把这段发我）</summary>\n\n")
+                    f.write("```json\n%s\n```\n\n</details>\n"
+                            % json.dumps(DIAG, ensure_ascii=False, indent=2))
         except OSError as e:
             log("结果文件写入失败：%s" % e)
 
