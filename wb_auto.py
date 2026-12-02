@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推 Telegram。
+"""wb_auto.py —— 云端 runner 执行的每日自动化：签到领积分，结果推 Telegram。
+
+推送内容只有三行：
+    签到本次拿到多少积分 / 有没有真的连续 / 账户可用积分还剩多少
 
 设计要点：
-  1. 一次运行把签到与派猫都做掉；
-  2. 先领已到家的旅行积分，再判断能否派新一趟；今日名额已用则不派；
-  3. 签到与猫猫状态分开汇报；
-  4. 猫猫失败不污染签到结论 —— 签到成功即整体成功。
+  1. 先查状态再决定是否领取，已签不重领（接口幂等）；
+  2. 签到结论与推送结论分开，推送失败不影响签到判定；
+  3. 只做签到，不含猫猫旅行等其它玩法。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 
-【本版相对飞书版的改动】
-  - push_feishu() → push_telegram()，改为调用 Telegram Bot API 的 sendMessage
-  - 环境变量 FEISHU_WEBHOOK → TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
-  - bot token 在 URL 路径里，因此日志与错误文案统一过 _scrub() 抹掉 token
-  - 通知新增「💰 总积分」一行，取自签到状态接口（pick_credits 按多个候选字段名探测）
+【接口来源】均从客户端 app.asar 中核对：
+  POST /v2/billing/meter/checkin-activity-status   今日签到状态（含连续天数）
+  POST /v2/billing/meter/daily-checkin             领取签到积分
+  POST /v2/billing/meter/get-user-resource-summary 账户积分汇总（可用积分）
+  POST /v2/billing/meter/get-enterprise-user-usage 企业账号额度（需 X-Enterprise-Id）
 """
 
 import html
@@ -32,8 +34,14 @@ MAX_RETRY = 3
 
 CODE_NO_NETWORK = -1
 
-# 抽成常量便于自测时指向本地 mock 服务
 TELEGRAM_API = "https://api.telegram.org"
+
+# 账户积分汇总接口。客户端里 billingPrefix 是 /v2，但 resourcePrefix 是空串，
+# 两处都可能，按顺序试，哪个通就用哪个（一次运行只探一次）。
+SUMMARY_PATHS = (
+    "/v2/billing/meter/get-user-resource-summary",
+    "/billing/meter/get-user-resource-summary",
+)
 
 
 def log(msg):
@@ -76,6 +84,14 @@ def as_int(value, default=0):
         return default
 
 
+def fmt_num(value):
+    """整数加千分位：1280 → 1,280。非数字原样返回。"""
+    try:
+        return "{:,}".format(int(value))
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def request(url, headers, method="GET", payload=None, retry=True):
     body = None
     if payload is not None:
@@ -102,16 +118,14 @@ def request(url, headers, method="GET", payload=None, retry=True):
             if 300 <= e.code < 400 and attempt < MAX_RETRY:
                 log("  · 收到 %d 跳转，%.1fs 后重试（%d/%d）"
                     % (e.code, 2.0 * attempt, attempt, MAX_RETRY))
-                import time
                 time.sleep(2.0 * attempt)
                 continue
             return e.code, body
         except Exception as e:
-            # 只对网络抖动与 5xx 重试；写操作靠接口幂等，最多重试一次
+            # 只对网络抖动与 5xx 重试；写操作靠接口幂等
             if not retry or attempt >= MAX_RETRY:
                 return CODE_NO_NETWORK, {"error": "%s: %s" % (type(e).__name__, e)}
             log("  · 请求异常，%.1fs 后重试（%d/%d）" % (2.0, attempt, MAX_RETRY))
-            import time
             time.sleep(2.0)
 
 
@@ -119,8 +133,8 @@ def get(url, headers):
     return request(url, headers, method="GET")
 
 
-def post(url, headers, payload=None):
-    return request(url, headers, method="POST", payload=payload)
+def post(url, headers, payload=None, retry=True):
+    return request(url, headers, method="POST", payload=payload, retry=retry)
 
 
 def api_ok(code, body):
@@ -134,33 +148,95 @@ def unwrap(body):
     return body if isinstance(body, dict) else {}
 
 
-# 总积分在不同客户端版本里字段名可能不一样，按优先级逐个探。
-# total_credits 是当前版本实测在用的；其余是兜底，探不到就显示「—」而不是瞎猜。
-CREDIT_KEYS = ("total_credits", "total_credit", "total_points", "credits",
-               "balance", "remain_credits", "score")
+# ---------------------------------------------------------------- 账户可用积分
+
+def _capacity(pkg, *keys):
+    """取一个积分包的容量字段，兼容驼峰/下划线两种命名。"""
+    for key in keys:
+        value = pkg.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return int(value)
+    return 0
 
 
-def pick_credits(status):
-    """从签到状态里挑出总积分。只接受标量，遇到 dict/list 跳过（那是别的结构）。"""
-    for key in CREDIT_KEYS:
-        value = dig(status, key)
-        if value is None or isinstance(value, (dict, list, bool)):
+def _sum_packages(packages):
+    """对应客户端的 sumSummaryCapacity：逐个包累加总量与剩余量。"""
+    total = left = 0
+    for pkg in packages:
+        if not isinstance(pkg, dict):
             continue
-        return value
+        total += _capacity(pkg, "CycleTotalCapacity", "cycle_total_capacity")
+        left += _capacity(pkg, "CycleRemainCapacity", "cycle_remain_capacity")
+    return left, total
+
+
+def fetch_balance(headers, endpoint):
+    """取账户「可用积分」。返回 {"left":int, "total":int, "unlimited":bool} 或 None。
+
+    个人账号：get-user-resource-summary → data.Packages[].CycleRemainCapacity 求和
+    企业账号：get-enterprise-user-usage（要 X-Enterprise-Id）→ limit_num - used_num
+    拿不到就返回 None，由上层显示「—」，绝不猜数字。
+    """
+    try:
+        for path in SUMMARY_PATHS:
+            code, body = post(endpoint + path, headers, {}, retry=False)
+            log("  [积分-汇总] %s HTTP %s %s"
+                % (path, code, json.dumps(masked(body), ensure_ascii=False)))
+            if not api_ok(code, body):
+                continue
+            data = unwrap(body)
+            packages = data.get("Packages") or data.get("packages")
+            if isinstance(packages, list):
+                left, total = _sum_packages(packages)
+                return {"left": left, "total": total, "unlimited": False,
+                        "paid": bool(data.get("IsPaidUser") or data.get("is_paid_user"))}
+
+        # 企业账号兜底：先拿 enterprise_id，再查额度
+        code, body = get(endpoint + "/v2/console/accounts", headers)
+        log("  [积分-账号] HTTP %s %s" % (code, json.dumps(masked(body), ensure_ascii=False)))
+        accounts = dig(unwrap(body), "accounts")
+        for acc in accounts if isinstance(accounts, list) else []:
+            eid = dig(acc, "enterprise_id") or dig(acc, "enterpriseId")
+            if not eid:
+                continue
+            h = dict(headers)
+            h["X-Enterprise-Id"] = str(eid)
+            code, body = post(endpoint + "/v2/billing/meter/get-enterprise-user-usage",
+                              h, {}, retry=False)
+            log("  [积分-企业] HTTP %s %s" % (code, json.dumps(masked(body), ensure_ascii=False)))
+            if not api_ok(code, body):
+                continue
+            data = unwrap(body)
+            limit = dig(data, "limit_num")
+            used = dig(data, "used_num")
+            if limit == -1:
+                return {"left": -1, "total": -1, "unlimited": True, "paid": True}
+            if isinstance(limit, (int, float)):
+                used = used if isinstance(used, (int, float)) else 0
+                return {"left": int(limit) - int(used), "total": int(limit),
+                        "unlimited": False, "paid": True}
+    except Exception as e:
+        log("  [积分] 取数异常（不影响签到结论）：%s: %s" % (type(e).__name__, e))
     return None
 
 
-def snapshot(status):
-    """把要在通知里展示的状态字段抽出来，合并进 run_checkin 的返回。
-
-    这样不管走哪个分支（已签 / 新领 / 活动未开），只要拿到过状态就有总积分，
-    不必依赖 report 文案里是否恰好带了这个数字。
-    """
-    total = pick_credits(status)
-    return {"total_credits": total} if total is not None else {}
-
-
 # ---------------------------------------------------------------- 签到
+
+def activity_snapshot(status):
+    """签到活动自身的状态快照。
+
+    注意 total_credits 是「签到活动累计获得的积分」，不是账户可用积分 ——
+    两者含义不同，别混用。这里只留作日志/调试，不参与推送文案。
+    """
+    snap = {}
+    streak = dig(status, "streak_days")
+    if isinstance(streak, (int, float)) and not isinstance(streak, bool):
+        snap["streak_days"] = int(streak)
+    total = dig(status, "total_credits")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        snap["activity_total_credits"] = int(total)
+    return snap
+
 
 def run_checkin(headers, endpoint):
     """查状态 → 未签才领。返回 (ok, 汇报 dict)。"""
@@ -179,10 +255,11 @@ def run_checkin(headers, endpoint):
         name = dig(status, "activity_name")
         return True, {"result": "INACTIVE",
                       "report": "签到活动未开启" + ("（%s）" % name if name else ""),
-                      **snapshot(status)}
+                      **activity_snapshot(status)}
 
     if dig(status, "today_checked_in") in (True, 1):
-        return True, {"result": "ALREADY", "report": _fmt_already(status), **snapshot(status)}
+        return True, {"result": "ALREADY", "report": _fmt_already(status),
+                      **activity_snapshot(status)}
 
     ccode, cbody = post(endpoint + "/v2/billing/meter/daily-checkin", headers)
     log("  [签到-领取] HTTP %s %s" % (ccode, json.dumps(masked(cbody), ensure_ascii=False)))
@@ -197,9 +274,11 @@ def run_checkin(headers, endpoint):
         s = unwrap(fresh)
         return True, {"result": "ALREADY",
                       "report": _fmt_already(s, via="今日已签过（服务端判定已领取）"),
-                      **snapshot(s)}
+                      **activity_snapshot(s)}
 
     credit = dig(unwrap(cbody), "credit")
+    if credit is None:
+        credit = dig(cbody, "credit")  # 有的版本把业务字段放在信封顶层
     if credit is not None:
         _, fresh = post(endpoint + "/v2/billing/meter/checkin-activity-status", headers)
         s = unwrap(fresh)
@@ -208,7 +287,7 @@ def run_checkin(headers, endpoint):
         tail = "（连续 %s 天）" % streak if streak is not None else ""
         return True, {"result": "CLAIMED", "credit": credit,
                       "report": "成功领取 %s 积分%s%s" % (credit, bonus, tail),
-                      **snapshot(s)}
+                      **activity_snapshot(s)}
 
     if isinstance(cbody, dict) and ("code" in cbody or "msg" in cbody):
         return False, {"result": "ERROR",
@@ -224,24 +303,8 @@ def _already_checked_in(code, body):
     return False
 
 
-def _fmt_eta(arrive_at, server_now):
-    """把秒级时间戳差格式化成人类可读文案；数据缺失时不编造。"""
-    if arrive_at is None or server_now is None:
-        return ""
-    try:
-        left = int(arrive_at) - int(server_now)
-    except (TypeError, ValueError):
-        return ""
-    if left <= 0:
-        return "，已到家待领"
-    if left < 3600:
-        return "，约 %d 分钟后到家" % max(1, left // 60)
-    return "，约 %.1f 小时后到家" % (left / 3600)
-
-
 def _fmt_already(status, via="今日已签过"):
-    """已签到的汇报文案。总积分不写在这里 —— 它由通知里独立的「总积分」一行负责，
-    避免同一个数字在一屏里出现两次。"""
+    """已签到的汇报文案（用于日志与 step summary，不直接进 Telegram 文案）。"""
     parts = []
     if dig(status, "today_credit") is not None:
         parts.append("今日 +%s" % dig(status, "today_credit"))
@@ -250,92 +313,64 @@ def _fmt_already(status, via="今日已签过"):
     return "%s（%s）" % (via, "，".join(parts)) if parts else via
 
 
-# ---------------------------------------------------------------- 猫猫
-
-def run_buddy(headers, endpoint):
-    """先领已到家的旅行积分，再判断能否派新一趟。猫猫失败不影响签到结论。"""
-    base = endpoint + "/v2/activity/growth"
-    notes = []
-    try:
-        scode, sbody = get(base + "/buddy/travel/status", headers)
-        log("  [猫猫-状态] HTTP %s %s" % (scode, json.dumps(masked(sbody), ensure_ascii=False)))
-
-        if scode == CODE_NO_NETWORK:
-            return {"result": "NETWORK", "report": "网络不可达，猫猫未处理", "notes": notes}
-        if scode in (401, 403):
-            return {"result": "AUTH", "report": "猫猫认证被拒（HTTP %s）" % scode, "notes": notes}
-        if not (200 <= scode < 300):
-            return {"result": "ERROR", "report": "旅行状态接口异常（HTTP %s）" % scode, "notes": notes}
-
-        raw_state = dig(unwrap(sbody), "state")
-        travel = raw_state
-        daily_limit = bool(dig(unwrap(sbody), "daily_limit_reached"))
-        travel_body = unwrap(sbody)
-
-        # 1) 已到家 → 先领积分
-        if travel == "arrived":
-            ccode, cbody = post(base + "/buddy/travel/claim", headers,
-                                {"record_id": dig(travel_body, "record_id")})
-            log("  [猫猫-领礼物] HTTP %s %s" % (ccode, json.dumps(masked(cbody), ensure_ascii=False)))
-            got = dig(unwrap(cbody), "reward_credit")
-            if api_ok(ccode, cbody) and got is not None:
-                notes.append("领旅行礼物 +%s 积分" % got)
-                travel = "idle"
-            else:
-                return {"result": "ERROR",
-                        "report": "领旅行礼物失败：%s（HTTP %s）" % (dig(cbody, "msg") or "未知", ccode),
-                        "notes": notes}
-        elif travel == "traveling":
-            loc = dig(travel_body, "location", "name") or "?"
-            notes.append("旅行中（%s%s）" % (loc, _fmt_eta(dig(travel_body, "arrive_at"),
-                                                          dig(travel_body, "server_now"))))
-
-        # 2) 判断能否派新一趟
-        if travel == "traveling":
-            return {"result": "IN_TRIP", "notes": notes,
-                    "report": "；".join(notes) if notes else "猫猫在旅行中，无需派出"}
-
-        if travel == "idle":
-            if daily_limit:
-                return {"result": "LIMIT_REACHED",
-                        "report": "；".join(notes + ["今日旅行名额已用完，不再派出"])}
-            kcode, kbody = get(base + "/buddy/travel/config", headers)
-            log("  [猫猫-目的地] HTTP %s %s" % (kcode, json.dumps(masked(kbody), ensure_ascii=False)))
-            locs = dig(unwrap(kbody), "locations") if 200 <= kcode < 300 else None
-            if not locs or not isinstance(locs[0], dict):
-                return {"result": "ERROR", "report": "未取到可派目的地", "notes": notes}
-            loc = locs[0]
-            dcode, dbody = post(base + "/buddy/travel/depart", headers,
-                                {"location_id": loc.get("id")})
-            log("  [猫猫-派出] HTTP %s %s" % (dcode, json.dumps(masked(dbody), ensure_ascii=False)))
-            if 200 <= dcode < 300:
-                depart = unwrap(dbody)
-                name = dig(depart, "location", "name") or loc.get("name") or "?"
-                dur = dig(depart, "duration_hours") or dig(depart, "location", "duration_hours")
-                notes.append("已派猫猫去%s%s" % (name, "（约 %s 小时后回）" % dur if dur else ""))
-                return {"result": "DEPARTED", "notes": notes, "report": "；".join(notes)}
-            msg = dig(unwrap(dbody), "msg") or dig(dbody, "msg") or ""
-            # 名额已用完属于正常幂等结果，不算失败
-            if "limit" in str(msg).lower() or dcode == 429:
-                notes.append("今日旅行名额已用完，不再派出")
-                return {"result": "LIMIT_REACHED", "notes": notes, "report": "；".join(notes)}
-            return {"result": "ERROR",
-                    "report": "派出失败：%s（HTTP %s）" % (msg or "未知", dcode), "notes": notes}
-
-        # 兜底：state 不是已知取值。原样汇报、不做写操作，避免误派或误领。
-        return {"result": "UNKNOWN_STATE",
-                "report": "；".join(notes) if notes else "未识别的旅行状态：%s" % raw_state,
-                "notes": notes}
-    except Exception as e:
-        return {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e), "notes": notes}
-
-
-# ---------------------------------------------------------------- Telegram
+# ---------------------------------------------------------------- 文案
 
 def _esc(text):
     """Telegram HTML 模式只要求转义 & < >；quote=False 免得引号变成实体更难读。"""
     return html.escape(str(text), quote=False)
 
+
+def build_message(checkin, balance):
+    """拼推送正文。返回 (text, overall_ok)。
+
+    三行结构：本次签到拿到多少 / 连续情况 / 账户可用积分。
+    「有没有真的连续」靠 streak_days 判定：
+      >=2 才算真连续；==1 说明今天是从头开始（断签或首签）；0 视为已断。
+    """
+    result = checkin.get("result")
+    overall_ok = bool(checkin.get("ok"))
+    streak = checkin.get("streak_days")
+    streak = int(streak) if isinstance(streak, (int, float)) else None
+
+    if result == "CLAIMED":
+        title = "Buddy 加油站 · 签到成功"
+        lines = ["✅ 本次签到 <b>+%s</b> 积分" % _esc(checkin.get("credit", 0))]
+    elif result == "ALREADY":
+        title = "Buddy 加油站 · 今日已签"
+        lines = ["ℹ️ 今天已经签过，本次未重复领取"]
+    elif result == "INACTIVE":
+        title = "Buddy 加油站 · 活动未开启"
+        lines = ["ℹ️ " + _esc(checkin.get("report", "签到活动未开启"))]
+    else:
+        title = "Buddy 加油站 · 签到失败"
+        lines = ["❌ " + _esc(checkin.get("report", "签到未完成"))]
+
+    # 连续情况：只在确实拿到签到状态时才说，避免瞎猜
+    if result in ("CLAIMED", "ALREADY"):
+        if streak is None:
+            lines.append("🔥 连续签到：<b>未知</b>")
+        elif streak >= 2:
+            lines.append("🔥 已连续签到 <b>%d</b> 天" % streak)
+        elif streak == 1:
+            lines.append("🆕 连续签到第 <b>1</b> 天（断签后重新开始）")
+        else:
+            lines.append("⚠️ 连续签到已中断")
+
+    # 账户可用积分（注意不是签到活动累计的那个数）
+    if balance is None:
+        lines.append("💰 可用积分 <b>—</b>")
+    elif balance.get("unlimited"):
+        lines.append("💰 可用积分 <b>不限量</b>")
+    elif balance.get("total"):
+        lines.append("💰 可用积分 <b>%s</b>（总额度 %s）"
+                     % (fmt_num(balance["left"]), fmt_num(balance["total"])))
+    else:
+        lines.append("💰 可用积分 <b>%s</b>" % fmt_num(balance.get("left", 0)))
+
+    return "<b>%s</b>\n\n%s" % (title, "\n".join(lines)), overall_ok
+
+
+# ---------------------------------------------------------------- Telegram
 
 def _scrub(text, secret):
     """bot token 在 URL 路径里，异常信息可能带出来，落日志/返回值前先抹掉。"""
@@ -373,29 +408,19 @@ def _tg_reason(body, bot_token, http_code=None):
     return "%s（%s）" % (head, hint) if hint else head
 
 
-def push_telegram(bot_token, chat_id, title, credit_line, checkin_line, buddy_line, overall_ok):
+def push_telegram(bot_token, chat_id, text):
     """推送到 Telegram Bot。返回 (ok, reason)。
 
-    与飞书版的重试策略保持一致：
+    重试策略：
       - 网络异常 / HTTP 5xx → 自动重试（最多 MAX_RETRY 次，退避），瞬时故障自愈
       - 429 限流 → 按返回的 retry_after 等待后重试
-      - 400/401/403/404 属配置问题 → 不重试（重试无用），原因带改法返回，写入 step summary
+      - 400/401/403/404 属配置问题 → 不重试（重试无用），原因带改法返回
     兜底：脚本幂等，当天 cron 有多个时段时，下一次运行会自动再推一遍当天结果。
     """
     url = "%s/bot%s/sendMessage" % (TELEGRAM_API, bot_token)
-    lines = [
-        "<b>%s · %s</b>" % (_esc(title), "成功" if overall_ok else "部分失败"),
-        credit_line,
-        "",
-        "<b>签到</b>",
-        _esc(checkin_line),
-        "",
-        "<b>猫猫旅行</b>",
-        _esc(buddy_line),
-    ]
     payload = {
         "chat_id": chat_id,
-        "text": "\n".join(lines),
+        "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
@@ -465,35 +490,30 @@ def main():
     checkin_ok, checkin = run_checkin(headers, endpoint)
     log("  结论：%s" % checkin["report"])
 
-    # 猫猫独立 try：任何异常都不影响签到结论
-    log("=== 2/2 猫猫旅行 ===")
-    try:
-        buddy = run_buddy(headers, endpoint)
-    except Exception as e:
-        buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
-    log("  结论：%s" % buddy.get("report", ""))
+    # 积分汇总放在签到之后取，这样能反映刚领到的那笔
+    log("=== 2/2 账户可用积分 ===")
+    balance = fetch_balance(headers, endpoint)
+    if balance is None:
+        log("  结论：未取到（推送里显示「—」）")
+    elif balance.get("unlimited"):
+        log("  结论：不限量")
+    else:
+        log("  结论：可用 %s / 总额度 %s" % (fmt_num(balance["left"]), fmt_num(balance["total"])))
 
-    # 整体成败只看签到：签到成功即成功
-    overall_ok = checkin_ok
-    checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
-    buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
-
-    # 总积分单独一行，且放在标题正下方 —— Telegram 的推送预览只显示开头两行，
-    # 这样锁屏/通知栏就能直接看到积分。拿不到就显示「—」，不编造。
-    total = checkin.get("total_credits")
-    credit_line = ("💰 总积分 <b>%s</b>" % _esc(total)) if total is not None else "💰 总积分 <b>—</b>"
+    checkin["ok"] = checkin_ok
+    text, overall_ok = build_message(checkin, balance)
+    print("MESSAGE_TEXT\n" + text)
 
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
     push_ok, push_reason = None, "未配置（缺少 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，本次不推送）"
     if bot_token and chat_id:
-        push_ok, push_reason = push_telegram(bot_token, chat_id, "每日自动化",
-                                             credit_line, checkin_line, buddy_line, overall_ok)
+        push_ok, push_reason = push_telegram(bot_token, chat_id, text)
     elif bot_token or chat_id:
         push_ok, push_reason = False, "TELEGRAM_BOT_TOKEN 与 TELEGRAM_CHAT_ID 必须同时配置"
 
     result = {
-        "checkin": {"ok": checkin_ok, **checkin},
-        "buddy": {k: v for k, v in buddy.items() if k != "notes"},
+        "checkin": {k: v for k, v in checkin.items() if k != "ok"},
+        "balance": balance,
         "push": {"ok": push_ok, "reason": push_reason},
         "overall_ok": overall_ok,
     }
@@ -503,13 +523,30 @@ def main():
     result_file = os.environ.get("WB_RESULT_FILE")
     if result_file:
         try:
+            if balance is None:
+                balance_cell = "—（未取到，看日志 [积分-汇总] 行）"
+            elif balance.get("unlimited"):
+                balance_cell = "不限量"
+            else:
+                balance_cell = "%s（总额度 %s）" % (fmt_num(balance["left"]),
+                                                  fmt_num(balance["total"]))
+            streak = checkin.get("streak_days")
+            if streak is None:
+                streak_cell = "未知"
+            elif streak >= 2:
+                streak_cell = "已连续 %d 天" % streak
+            elif streak == 1:
+                streak_cell = "第 1 天（断签后重新开始）"
+            else:
+                streak_cell = "已中断"
+
             push_line = ("✅ 已推送到 Telegram" if push_ok
                          else "❌ 推送失败：%s" % push_reason)
             with open(result_file, "w", encoding="utf-8") as f:
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
-                f.write("| 签到 | %s |\n" % checkin_line)
-                f.write("| 总积分 | %s |\n" % (total if total is not None else "—"))
-                f.write("| 猫猫旅行 | %s |\n" % buddy_line)
+                f.write("| 签到 | %s |\n" % checkin["report"])
+                f.write("| 连续签到 | %s |\n" % streak_cell)
+                f.write("| 可用积分 | %s |\n" % balance_cell)
                 f.write("| Telegram 推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
         except OSError as e:
