@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推飞书。
+"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推 Telegram。
 
 设计要点：
   1. 一次运行把签到与派猫都做掉；
@@ -9,8 +9,14 @@
   4. 猫猫失败不污染签到结论 —— 签到成功即整体成功。
 
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
+
+【本版相对飞书版的改动】
+  - push_feishu() → push_telegram()，改为调用 Telegram Bot API 的 sendMessage
+  - 环境变量 FEISHU_WEBHOOK → TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+  - bot token 在 URL 路径里，因此日志与错误文案统一过 _scrub() 抹掉 token
 """
 
+import html
 import json
 import os
 import ssl
@@ -24,6 +30,9 @@ REQUEST_TIMEOUT = 20
 MAX_RETRY = 3
 
 CODE_NO_NETWORK = -1
+
+# 抽成常量便于自测时指向本地 mock 服务
+TELEGRAM_API = "https://api.telegram.org"
 
 
 def log(msg):
@@ -292,83 +301,128 @@ def run_buddy(headers, endpoint):
         return {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e), "notes": notes}
 
 
-# ---------------------------------------------------------------- 飞书
+# ---------------------------------------------------------------- Telegram
 
-def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
-    """推送到飞书自定义机器人。返回 (ok, reason)。
+def _esc(text):
+    """Telegram HTML 模式只要求转义 & < >；quote=False 免得引号变成实体更难读。"""
+    return html.escape(str(text), quote=False)
 
-    重试策略与业务请求、WPS 版保持一致：
+
+def _scrub(text, secret):
+    """bot token 在 URL 路径里，异常信息可能带出来，落日志/返回值前先抹掉。"""
+    s = str(text)
+    return s.replace(secret, "<BOT_TOKEN>") if secret else s
+
+
+def _tg_reason(body, bot_token, http_code=None):
+    """把 Telegram 的 error_code / description 翻成能直接照做的中文提示。"""
+    body = body if isinstance(body, dict) else {}
+    code = body.get("error_code") or http_code
+    desc = body.get("description") or ""
+    low = desc.lower()
+
+    if "chat not found" in low:
+        hint = "chat_id 不对，或你还没主动给这个 bot 发过 /start（私聊必须由你先发起）"
+    elif "unauthorized" in low or code == 401:
+        hint = "bot token 不对，检查 Secret TELEGRAM_BOT_TOKEN"
+    elif "bot was blocked" in low:
+        hint = "你把这个 bot 拉黑了，去私聊里解除后再试"
+    elif "bot is not a member" in low or "not enough rights" in low:
+        hint = "bot 不在这个群里（或没有发言权限），先把 bot 拉进群"
+    elif "chat_id is empty" in low or ("chat_id" in low and "integer" in low):
+        hint = "TELEGRAM_CHAT_ID 没填或格式不对"
+    elif "can't parse entities" in low or "unsupported start tag" in low:
+        hint = "消息里的 HTML 实体没转义好（本脚本已自动转义；出现此错多为文案里混入了裸 < > &）"
+    elif code == 429:
+        hint = "发送太频繁被限流，稍后重试即可"
+    elif code == 404:
+        hint = "接口地址不对，通常是 token 里混进了空格或换行"
+    else:
+        hint = ""
+
+    head = "Telegram 返回 %s：%s" % (code if code else "未知", _scrub(desc or "无描述", bot_token))
+    return "%s（%s）" % (head, hint) if hint else head
+
+
+def push_telegram(bot_token, chat_id, title, checkin_line, buddy_line, overall_ok):
+    """推送到 Telegram Bot。返回 (ok, reason)。
+
+    与飞书版的重试策略保持一致：
       - 网络异常 / HTTP 5xx → 自动重试（最多 MAX_RETRY 次，退避），瞬时故障自愈
-      - 飞书业务拒绝（19001 地址无效、机器人开启签名校验等）→ 不重试（重试无用），
-        原因带改法返回，写入结果供 step summary 展示
+      - 429 限流 → 按返回的 retry_after 等待后重试
+      - 400/401/403/404 属配置问题 → 不重试（重试无用），原因带改法返回，写入 step summary
     兜底：脚本幂等，当天 cron 有多个时段时，下一次运行会自动再推一遍当天结果。
     """
-    color = "green" if overall_ok else "red"
+    url = "%s/bot%s/sendMessage" % (TELEGRAM_API, bot_token)
     lines = [
-        "**%s**" % title,
+        "<b>%s · %s</b>" % (_esc(title), "成功" if overall_ok else "部分失败"),
         "",
-        "**签到**",
-        checkin_line,
+        "<b>签到</b>",
+        _esc(checkin_line),
         "",
-        "**猫猫旅行**",
-        buddy_line,
+        "<b>猫猫旅行</b>",
+        _esc(buddy_line),
     ]
     payload = {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "template": color,
-                "title": {"tag": "plain_text",
-                          "content": "Buddy 加油站 · %s" % ("成功" if overall_ok else "部分失败")},
-            },
-            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
-        },
+        "chat_id": chat_id,
+        "text": "\n".join(lines),
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
     }
-    data = json.dumps(payload).encode("utf-8")
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
     attempt = 0
     while True:
         attempt += 1
         try:
-            req = urllib.request.Request(webhook, data=data, method="POST",
+            req = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=15, context=ssl.create_default_context()) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
-                log("  [飞书] HTTP %s %s" % (resp.status, json.dumps(body, ensure_ascii=False)))
-                if body.get("code") == 0:
+                log("  [Telegram] HTTP %s %s" % (resp.status, json.dumps(body, ensure_ascii=False)))
+                if body.get("ok") is True:
                     return True, ""
-                return False, ("飞书返回码 %s（19001 多为地址不对；机器人若开了签名校验也会失败。"
-                               "这是配置问题，重试无用：检查 Secret FEISHU_WEBHOOK，或建机器人时"
-                               "不要勾选签名校验）" % body.get("code", "未知"))
+                return False, _tg_reason(body, bot_token)
         except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = {"description": raw[:200]}
+            log("  [Telegram] HTTP %s %s" % (e.code, json.dumps(body, ensure_ascii=False)))
+
+            if e.code == 429 and attempt < MAX_RETRY:
+                wait = as_int(dig(body, "parameters", "retry_after"), 3) + 1
+                log("  [Telegram] 触发限流，%ds 后重试（%d/%d）" % (wait, attempt, MAX_RETRY))
+                time.sleep(wait)
+                continue
             if e.code >= 500 and attempt < MAX_RETRY:
-                log("  [飞书] HTTP %s，退避后重试（%d/%d）" % (e.code, attempt, MAX_RETRY))
+                log("  [Telegram] HTTP %s，退避后重试（%d/%d）" % (e.code, attempt, MAX_RETRY))
                 time.sleep(2.0 * attempt)
                 continue
-            if e.code >= 500:
-                return False, "重试 %d 次后仍 HTTP %s" % (MAX_RETRY, e.code)
-            return False, "HTTP %s" % e.code
+            return False, _tg_reason(body, bot_token, e.code)
         except Exception as e:
+            detail = _scrub("%s: %s" % (type(e).__name__, e), bot_token)
             if attempt < MAX_RETRY:
-                log("  [飞书] 请求异常，退避后重试（%d/%d）：%s: %s"
-                    % (attempt, MAX_RETRY, type(e).__name__, e))
+                log("  [Telegram] 请求异常，退避后重试（%d/%d）：%s" % (attempt, MAX_RETRY, detail))
                 time.sleep(2.0 * attempt)
                 continue
-            return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
+            return False, "重试 %d 次后仍异常：%s" % (MAX_RETRY, detail)
 
 
 # ---------------------------------------------------------------- 主流程
 
 def main():
     token = os.environ.get("WB_ACCESS_TOKEN")
-    webhook = os.environ.get("FEISHU_WEBHOOK")
+    bot_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
     endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
 
     if not token:
         log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
         return 2
-    if not webhook:
-        log("缺少环境变量 FEISHU_WEBHOOK")
+    if not (bot_token and chat_id):
+        log("缺少环境变量 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，本次只跑任务、不推送")
 
     headers = {
         "Accept": "application/json",
@@ -395,9 +449,12 @@ def main():
     buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
 
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
-    push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
-    if webhook:
-        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+    push_ok, push_reason = None, "未配置（缺少 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，本次不推送）"
+    if bot_token and chat_id:
+        push_ok, push_reason = push_telegram(bot_token, chat_id, "每日自动化",
+                                             checkin_line, buddy_line, overall_ok)
+    elif bot_token or chat_id:
+        push_ok, push_reason = False, "TELEGRAM_BOT_TOKEN 与 TELEGRAM_CHAT_ID 必须同时配置"
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
@@ -411,13 +468,13 @@ def main():
     result_file = os.environ.get("WB_RESULT_FILE")
     if result_file:
         try:
-            push_line = ("✅ 已推送到飞书" if push_ok
+            push_line = ("✅ 已推送到 Telegram" if push_ok
                          else "❌ 推送失败：%s" % push_reason)
             with open(result_file, "w", encoding="utf-8") as f:
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin_line)
                 f.write("| 猫猫旅行 | %s |\n" % buddy_line)
-                f.write("| 飞书推送 | %s |\n" % push_line)
+                f.write("| Telegram 推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
         except OSError as e:
             log("结果文件写入失败：%s" % e)
