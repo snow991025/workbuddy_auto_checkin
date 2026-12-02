@@ -14,6 +14,7 @@
   - push_feishu() → push_telegram()，改为调用 Telegram Bot API 的 sendMessage
   - 环境变量 FEISHU_WEBHOOK → TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
   - bot token 在 URL 路径里，因此日志与错误文案统一过 _scrub() 抹掉 token
+  - 通知新增「💰 总积分」一行，取自签到状态接口（pick_credits 按多个候选字段名探测）
 """
 
 import html
@@ -133,6 +134,32 @@ def unwrap(body):
     return body if isinstance(body, dict) else {}
 
 
+# 总积分在不同客户端版本里字段名可能不一样，按优先级逐个探。
+# total_credits 是当前版本实测在用的；其余是兜底，探不到就显示「—」而不是瞎猜。
+CREDIT_KEYS = ("total_credits", "total_credit", "total_points", "credits",
+               "balance", "remain_credits", "score")
+
+
+def pick_credits(status):
+    """从签到状态里挑出总积分。只接受标量，遇到 dict/list 跳过（那是别的结构）。"""
+    for key in CREDIT_KEYS:
+        value = dig(status, key)
+        if value is None or isinstance(value, (dict, list, bool)):
+            continue
+        return value
+    return None
+
+
+def snapshot(status):
+    """把要在通知里展示的状态字段抽出来，合并进 run_checkin 的返回。
+
+    这样不管走哪个分支（已签 / 新领 / 活动未开），只要拿到过状态就有总积分，
+    不必依赖 report 文案里是否恰好带了这个数字。
+    """
+    total = pick_credits(status)
+    return {"total_credits": total} if total is not None else {}
+
+
 # ---------------------------------------------------------------- 签到
 
 def run_checkin(headers, endpoint):
@@ -150,10 +177,12 @@ def run_checkin(headers, endpoint):
     status = unwrap(sbody)
     if dig(status, "active") is False:
         name = dig(status, "activity_name")
-        return True, {"result": "INACTIVE", "report": "签到活动未开启" + ("（%s）" % name if name else "")}
+        return True, {"result": "INACTIVE",
+                      "report": "签到活动未开启" + ("（%s）" % name if name else ""),
+                      **snapshot(status)}
 
     if dig(status, "today_checked_in") in (True, 1):
-        return True, {"result": "ALREADY", "report": _fmt_already(status)}
+        return True, {"result": "ALREADY", "report": _fmt_already(status), **snapshot(status)}
 
     ccode, cbody = post(endpoint + "/v2/billing/meter/daily-checkin", headers)
     log("  [签到-领取] HTTP %s %s" % (ccode, json.dumps(masked(cbody), ensure_ascii=False)))
@@ -165,8 +194,10 @@ def run_checkin(headers, endpoint):
 
     if _already_checked_in(ccode, cbody):
         _, fresh = post(endpoint + "/v2/billing/meter/checkin-activity-status", headers)
+        s = unwrap(fresh)
         return True, {"result": "ALREADY",
-                      "report": _fmt_already(unwrap(fresh), via="今日已签过（服务端判定已领取）")}
+                      "report": _fmt_already(s, via="今日已签过（服务端判定已领取）"),
+                      **snapshot(s)}
 
     credit = dig(unwrap(cbody), "credit")
     if credit is not None:
@@ -174,12 +205,10 @@ def run_checkin(headers, endpoint):
         s = unwrap(fresh)
         bonus = "，且为连签奖励日" if dig(s, "is_streak_day") else ""
         streak = dig(s, "streak_days")
-        cum = dig(s, "total_credits")
-        tail = ""
-        if streak is not None:
-            tail = "（连续 %s 天%s）" % (streak, "，累计 %s 积分" % cum if cum is not None else "")
+        tail = "（连续 %s 天）" % streak if streak is not None else ""
         return True, {"result": "CLAIMED", "credit": credit,
-                      "report": "成功领取 %s 积分%s%s" % (credit, bonus, tail)}
+                      "report": "成功领取 %s 积分%s%s" % (credit, bonus, tail),
+                      **snapshot(s)}
 
     if isinstance(cbody, dict) and ("code" in cbody or "msg" in cbody):
         return False, {"result": "ERROR",
@@ -211,13 +240,13 @@ def _fmt_eta(arrive_at, server_now):
 
 
 def _fmt_already(status, via="今日已签过"):
+    """已签到的汇报文案。总积分不写在这里 —— 它由通知里独立的「总积分」一行负责，
+    避免同一个数字在一屏里出现两次。"""
     parts = []
     if dig(status, "today_credit") is not None:
         parts.append("今日 +%s" % dig(status, "today_credit"))
     if dig(status, "streak_days") is not None:
         parts.append("连续 %s 天" % dig(status, "streak_days"))
-    if dig(status, "total_credits") is not None:
-        parts.append("累计 %s 积分" % dig(status, "total_credits"))
     return "%s（%s）" % (via, "，".join(parts)) if parts else via
 
 
@@ -344,7 +373,7 @@ def _tg_reason(body, bot_token, http_code=None):
     return "%s（%s）" % (head, hint) if hint else head
 
 
-def push_telegram(bot_token, chat_id, title, checkin_line, buddy_line, overall_ok):
+def push_telegram(bot_token, chat_id, title, credit_line, checkin_line, buddy_line, overall_ok):
     """推送到 Telegram Bot。返回 (ok, reason)。
 
     与飞书版的重试策略保持一致：
@@ -356,6 +385,7 @@ def push_telegram(bot_token, chat_id, title, checkin_line, buddy_line, overall_o
     url = "%s/bot%s/sendMessage" % (TELEGRAM_API, bot_token)
     lines = [
         "<b>%s · %s</b>" % (_esc(title), "成功" if overall_ok else "部分失败"),
+        credit_line,
         "",
         "<b>签到</b>",
         _esc(checkin_line),
@@ -448,11 +478,16 @@ def main():
     checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
     buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
 
+    # 总积分单独一行，且放在标题正下方 —— Telegram 的推送预览只显示开头两行，
+    # 这样锁屏/通知栏就能直接看到积分。拿不到就显示「—」，不编造。
+    total = checkin.get("total_credits")
+    credit_line = ("💰 总积分 <b>%s</b>" % _esc(total)) if total is not None else "💰 总积分 <b>—</b>"
+
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
     push_ok, push_reason = None, "未配置（缺少 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，本次不推送）"
     if bot_token and chat_id:
         push_ok, push_reason = push_telegram(bot_token, chat_id, "每日自动化",
-                                             checkin_line, buddy_line, overall_ok)
+                                             credit_line, checkin_line, buddy_line, overall_ok)
     elif bot_token or chat_id:
         push_ok, push_reason = False, "TELEGRAM_BOT_TOKEN 与 TELEGRAM_CHAT_ID 必须同时配置"
 
@@ -473,6 +508,7 @@ def main():
             with open(result_file, "w", encoding="utf-8") as f:
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin_line)
+                f.write("| 总积分 | %s |\n" % (total if total is not None else "—"))
                 f.write("| 猫猫旅行 | %s |\n" % buddy_line)
                 f.write("| Telegram 推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
