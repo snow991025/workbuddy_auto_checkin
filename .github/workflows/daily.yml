@@ -49,7 +49,9 @@ jobs:
         id: run
         env:
           WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
-          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          # Telegram 需要两个 Secret：bot token 与 chat id（改自原版 FEISHU_WEBHOOK）
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WB_ENDPOINT: https://copilot.tencent.com
           WB_RESULT_FILE: ${{ runner.temp }}/wb_result.json
         run: |
@@ -63,7 +65,7 @@ jobs:
           # 签到成功即成功：脚本自身已把猫猫失败与签到结论解耦，
           # 这里统一以 0 退出，仅用 warning 提示存在未完成项。
           if [ "$code" -ne 0 ]; then
-            echo "::warning::本轮存在未完成项，详见上方日志与飞书卡片"
+            echo "::warning::本轮存在未完成项，详见上方日志与 Telegram 消息"
           fi
           exit 0
 
